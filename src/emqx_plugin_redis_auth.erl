@@ -37,7 +37,8 @@
 %% `client.authenticate' hook callback
 -export([authenticate/2]).
 
--export([get_config/0, ping/0, redis_options/0, startup_check/0, failover_to_http/0]).
+-export([get_config/0, ping/0, redis_options/0, reload/0, reload/1,
+         startup_check/0, failover_to_http/0]).
 
 %%--------------------------------------------------------------------
 %% Plugin lifecycle
@@ -271,6 +272,47 @@ redis_q(Command) ->
             emqx_plugin_redis_auth_conn:q(Pid, Command, Timeout)
     end.
 
+%% Reload the current application environment without unloading the plugin.
+reload() ->
+    Opts = redis_options(),
+    case probe_redis(Opts) of
+        ok -> reload_pool(Opts);
+        {error, _Reason} = Error -> Error
+    end.
+
+%% Validate a new password before making it the configured value, then roll
+%% the connection pool over to clients using that password.
+reload(Password) when is_binary(Password) ->
+    Opts = (redis_options())#{password := Password},
+    case probe_redis(Opts) of
+        ok ->
+            ok = application:set_env(?APP, redis_password, Password),
+            reload_pool(Opts);
+        {error, _Reason} = Error ->
+            Error
+    end;
+reload(Password) when is_list(Password) ->
+    reload(iolist_to_binary(Password)).
+
+reload_pool(Opts) ->
+    case redis_pids() of
+        [] ->
+            {error, no_connections};
+        Pids ->
+            Results = [{Pid, emqx_plugin_redis_auth_conn:reload(Pid, Opts)}
+                       || Pid <- Pids],
+            Failures = [{Pid, Reason} || {Pid, {error, Reason}} <- Results],
+            case Failures of
+                [] ->
+                    ?LOG_INFO("redis_auth_reload_succeeded connections=~p", [length(Pids)]),
+                    ok;
+                _ ->
+                    ?LOG_ERROR("redis_auth_reload_failed total=~p failed=~p failures=~p",
+                               [length(Pids), length(Failures), Failures]),
+                    {error, {connection_reload_failed, Failures}}
+            end
+    end.
+
 ping() ->
     redis_q(["PING"]).
 
@@ -335,8 +377,11 @@ failover_plugin() ->
 %% down Redis from producing one eredis crash report per retry, and a PING on
 %% a real client verifies that auth/database are usable.
 probe_redis() ->
+    probe_redis(redis_options()).
+
+probe_redis(Opts) ->
     #{host := Host0, port := Port, database := Database,
-      password := Password, connect_timeout := Timeout} = redis_options(),
+      password := Password, connect_timeout := Timeout} = Opts,
     Host = host_to_list(Host0),
     case gen_tcp:connect(Host, Port, [binary, {active, false}], Timeout) of
         {ok, Sock} ->

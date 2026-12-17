@@ -18,6 +18,18 @@ cmd(["status"]) ->
         Other ->
             emqx_ctl:print("Redis auth: unavailable (~p)~n", [Other])
     end;
+cmd(["reload"]) ->
+    print_reload_result(emqx_plugin_redis_auth:reload());
+cmd(["reload", Password]) ->
+    print_reload_result(emqx_plugin_redis_auth:reload(Password));
 cmd(_) ->
     emqx_ctl:usage([{"emqx_plugin_redis_auth get-config", "get current plugin config"},
-                    {"emqx_plugin_redis_auth status", "check Redis connectivity"}]).
+                    {"emqx_plugin_redis_auth status", "check Redis connectivity"},
+                    {"emqx_plugin_redis_auth reload", "reload current Redis config"},
+                    {"emqx_plugin_redis_auth reload <password>",
+                     "update Redis password and reload connections"}]).
+
+print_reload_result(ok) ->
+    emqx_ctl:print("Redis auth: configuration reloaded~n");
+print_reload_result({error, Reason}) ->
+    emqx_ctl:print("Redis auth: reload failed (~p)~n", [Reason]).

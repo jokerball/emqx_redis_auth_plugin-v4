@@ -37,7 +37,7 @@ init([]) ->
            type => worker,
            modules => [emqx_plugin_redis_auth_log]}
          | [#{id => {conn, I},
-             start => {emqx_plugin_redis_auth_conn, start_link, [Opts]},
+             start => {emqx_plugin_redis_auth_conn, start_link, []},
              restart => permanent,
              shutdown => 5000,
              type => worker,

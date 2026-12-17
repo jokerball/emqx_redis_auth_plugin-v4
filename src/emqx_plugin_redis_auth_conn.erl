@@ -19,7 +19,7 @@
 
 -include_lib("kernel/include/logger.hrl").
 
--export([start_link/1, q/3, is_connected/1]).
+-export([start_link/0, q/3, reload/2, is_connected/1]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
@@ -33,8 +33,18 @@
 %% stays visible without one line per retry per connection.
 -define(WARN_INTERVAL_MS, 300000).
 
-start_link(Opts) ->
-    gen_server:start_link(?MODULE, [Opts], []).
+start_link() ->
+    gen_server:start_link(?MODULE, [], []).
+
+reload(Pid, Opts) ->
+    Timeout = maps:get(connect_timeout, Opts, 5000),
+    try
+        gen_server:call(Pid, {reload, Opts}, Timeout * 3 + 2000)
+    catch
+        exit:{timeout, _} -> {error, timeout};
+        exit:{noproc, _} -> {error, no_connection};
+        exit:Reason -> {error, {reload_call_failed, Reason}}
+    end.
 
 q(Pid, Command, Timeout) ->
     try
@@ -54,10 +64,20 @@ is_connected(Pid) ->
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
-init([Opts]) ->
+init([]) ->
     process_flag(trap_exit, true),
+    Opts = emqx_plugin_redis_auth:redis_options(),
     {ok, connect(#state{opts = Opts})}.
 
+handle_call({reload, Opts}, _From, State) ->
+    case start_verified_client(Opts) of
+        {ok, NewClient} ->
+            stop_client(State#state.client),
+            {reply, ok, State#state{opts = Opts, client = NewClient,
+                                    last_error = undefined, last_warn_ms = 0}};
+        {error, _Reason} = Error ->
+            {reply, Error, State}
+    end;
 handle_call({q, _Command, _Timeout}, _From, State = #state{client = undefined}) ->
     {reply, {error, no_connection}, State};
 handle_call({q, Command, Timeout}, _From, State = #state{client = Client}) ->
@@ -75,6 +95,8 @@ handle_call(_Req, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info(connect, State = #state{client = Client}) when is_pid(Client) ->
+    {noreply, State};
 handle_info(connect, State) ->
     {noreply, connect(State)};
 handle_info({'EXIT', Client, Reason}, State = #state{client = Client}) ->
@@ -84,11 +106,8 @@ handle_info({'EXIT', Client, Reason}, State = #state{client = Client}) ->
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, #state{client = undefined}) ->
-    ok;
-terminate(_Reason, #state{client = Client}) ->
-    _ = catch eredis:stop(Client),
-    ok.
+terminate(_Reason, State) ->
+    stop_client(State#state.client).
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
@@ -138,6 +157,38 @@ probe(#{host := Host0, port := Port, connect_timeout := Timeout}) ->
         {error, Reason} ->
             {error, Reason}
     end.
+
+start_verified_client(Opts = #{connect_timeout := Timeout}) ->
+    case probe(Opts) of
+        ok ->
+            case start_client(Opts) of
+                {ok, Client} ->
+                    Result =
+                        try eredis:q(Client, ["PING"], Timeout) of
+                            {ok, _} -> ok;
+                            Other -> {error, {unexpected_ping_reply, Other}}
+                        catch
+                            Class:Reason -> {error, {Class, Reason}}
+                        end,
+                    case Result of
+                        ok ->
+                            {ok, Client};
+                        {error, _Reason} = Error ->
+                            stop_client(Client),
+                            Error
+                    end;
+                {error, _Reason} = Error ->
+                    Error
+            end;
+        {error, _Reason} = Error ->
+            Error
+    end.
+
+stop_client(undefined) ->
+    ok;
+stop_client(Client) ->
+    _ = catch eredis:stop(Client),
+    ok.
 
 start_client(#{host := Host0,
                port := Port,
