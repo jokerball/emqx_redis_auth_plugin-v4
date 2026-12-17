@@ -37,7 +37,7 @@
 %% `client.authenticate' hook callback
 -export([authenticate/2]).
 
--export([get_config/0, ping/0, redis_options/0]).
+-export([get_config/0, ping/0, redis_options/0, startup_check/0, failover_to_http/0]).
 
 %%--------------------------------------------------------------------
 %% Plugin lifecycle
@@ -273,6 +273,97 @@ redis_q(Command) ->
 
 ping() ->
     redis_q(["PING"]).
+
+%%--------------------------------------------------------------------
+%% Startup failover
+%%
+%% On startup the plugin probes Redis. If it stays unreachable after
+%% `start_retry_count' attempts (separated by `start_retry_interval_ms'),
+%% startup_check/0 returns `failover': the authentication hook is not
+%% registered and failover_to_http/0 unloads this plugin and enables the
+%% fallback auth plugin instead, so a down Redis does not lock out devices.
+%%--------------------------------------------------------------------
+
+startup_check() ->
+    case conf_bool(start_failover, true) of
+        false ->
+            ok;
+        true ->
+            Retries = max(1, conf_int(start_retry_count, 3)),
+            Interval = max(0, conf_int(start_retry_interval_ms, 1000)),
+            startup_check(Retries, Interval)
+    end.
+
+startup_check(0, _Interval) ->
+    ?LOG_WARNING("redis_auth_startup_probe_giving_up retries_exhausted"),
+    failover;
+startup_check(N, Interval) ->
+    case probe_redis() of
+        ok ->
+            ?LOG_INFO("redis_auth_startup_probe ok"),
+            ok;
+        {error, Reason} ->
+            ?LOG_WARNING("redis_auth_startup_probe_failed attempt=~p reason=~p",
+                         [N, Reason]),
+            timer:sleep(Interval),
+            startup_check(N - 1, Interval)
+    end.
+
+%% Runs in a separate process (spawned from start/2) so that emqx_plugins:unload/load
+%% never re-enter the application controller from inside this plugin's own startup.
+failover_to_http() ->
+    %% Let the plugin application finish starting before we stop it.
+    timer:sleep(500),
+    ?LOG_ALERT("redis_auth_startup_failover unloading_self enabling_fallback"),
+    _ = emqx_plugins:unload(?APP),
+    Fallback = failover_plugin(),
+    case emqx_plugins:load(Fallback) of
+        ok ->
+            ?LOG_INFO("redis_auth_failover_loaded fallback_plugin=~p", [Fallback]);
+        {error, Reason} ->
+            ?LOG_ERROR("redis_auth_failover_load_failed fallback_plugin=~p reason=~p",
+                       [Fallback, Reason])
+    end.
+
+failover_plugin() ->
+    Bin = conf_bin(failover_plugin, <<"emqx_auth_http">>),
+    try list_to_existing_atom(binary_to_list(Bin))
+    catch _:_ -> emqx_auth_http
+    end.
+
+%% Lowest-common-denominator reachability check: a plain TCP connect keeps a
+%% down Redis from producing one eredis crash report per retry, and a PING on
+%% a real client verifies that auth/database are usable.
+probe_redis() ->
+    #{host := Host0, port := Port, database := Database,
+      password := Password, connect_timeout := Timeout} = redis_options(),
+    Host = host_to_list(Host0),
+    case gen_tcp:connect(Host, Port, [binary, {active, false}], Timeout) of
+        {ok, Sock} ->
+            _ = gen_tcp:close(Sock),
+            probe_redis_auth(Host, Port, Database, Password, Timeout);
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+probe_redis_auth(Host, Port, Database, Password, Timeout) ->
+    case eredis:start_link(Host, Port, Database, Password, 1000, Timeout) of
+        {ok, Client} ->
+            Result =
+                try eredis:q(Client, ["PING"], Timeout) of
+                    {ok, _} -> ok;
+                    Other -> {error, {unexpected_ping_reply, Other}}
+                catch
+                    _:Reason -> {error, Reason}
+                end,
+            _ = catch eredis:stop(Client),
+            Result;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+host_to_list(Host) when is_binary(Host) -> binary_to_list(Host);
+host_to_list(Host) -> Host.
 
 pick_client(Command) ->
     case redis_pids() of
