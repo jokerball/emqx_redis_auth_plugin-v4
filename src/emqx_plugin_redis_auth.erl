@@ -37,8 +37,7 @@
 %% `client.authenticate' hook callback
 -export([authenticate/2]).
 
--export([get_config/0, ping/0, redis_options/0, reload/0, reload/1,
-         startup_check/0, failover_to_http/0]).
+-export([get_config/0, ping/0, redis_options/0, reload/0, reload/1]).
 
 %%--------------------------------------------------------------------
 %% Plugin lifecycle
@@ -274,25 +273,29 @@ redis_q(Command) ->
 
 %% Reload the current application environment without unloading the plugin.
 reload() ->
-    Opts = redis_options(),
+    do_reload(redis_options()).
+
+%% Validate a new password before making it the configured value, then roll
+%% the connection pool over to clients using that password.
+reload(Password) when is_binary(Password) ->
+    do_reload((redis_options())#{password := Password}, Password);
+reload(Password) when is_list(Password) ->
+    reload(iolist_to_binary(Password)).
+
+do_reload(Opts) ->
     case probe_redis(Opts) of
         ok -> reload_pool(Opts);
         {error, _Reason} = Error -> Error
     end.
 
-%% Validate a new password before making it the configured value, then roll
-%% the connection pool over to clients using that password.
-reload(Password) when is_binary(Password) ->
-    Opts = (redis_options())#{password := Password},
+do_reload(Opts, Password) ->
     case probe_redis(Opts) of
         ok ->
             ok = application:set_env(?APP, redis_password, Password),
             reload_pool(Opts);
         {error, _Reason} = Error ->
             Error
-    end;
-reload(Password) when is_list(Password) ->
-    reload(iolist_to_binary(Password)).
+    end.
 
 reload_pool(Opts) ->
     case redis_pids() of
@@ -316,69 +319,9 @@ reload_pool(Opts) ->
 ping() ->
     redis_q(["PING"]).
 
-%%--------------------------------------------------------------------
-%% Startup failover
-%%
-%% On startup the plugin probes Redis. If it stays unreachable after
-%% `start_retry_count' attempts (separated by `start_retry_interval_ms'),
-%% startup_check/0 returns `failover': the authentication hook is not
-%% registered and failover_to_http/0 unloads this plugin and enables the
-%% fallback auth plugin instead, so a down Redis does not lock out devices.
-%%--------------------------------------------------------------------
-
-startup_check() ->
-    case conf_bool(start_failover, true) of
-        false ->
-            ok;
-        true ->
-            Retries = max(1, conf_int(start_retry_count, 3)),
-            Interval = max(0, conf_int(start_retry_interval_ms, 1000)),
-            startup_check(Retries, Interval)
-    end.
-
-startup_check(0, _Interval) ->
-    ?LOG_WARNING("redis_auth_startup_probe_giving_up retries_exhausted"),
-    failover;
-startup_check(N, Interval) ->
-    case probe_redis() of
-        ok ->
-            ?LOG_INFO("redis_auth_startup_probe ok"),
-            ok;
-        {error, Reason} ->
-            ?LOG_WARNING("redis_auth_startup_probe_failed attempt=~p reason=~p",
-                         [N, Reason]),
-            timer:sleep(Interval),
-            startup_check(N - 1, Interval)
-    end.
-
-%% Runs in a separate process (spawned from start/2) so that emqx_plugins:unload/load
-%% never re-enter the application controller from inside this plugin's own startup.
-failover_to_http() ->
-    %% Let the plugin application finish starting before we stop it.
-    timer:sleep(500),
-    ?LOG_ALERT("redis_auth_startup_failover unloading_self enabling_fallback"),
-    _ = emqx_plugins:unload(?APP),
-    Fallback = failover_plugin(),
-    case emqx_plugins:load(Fallback) of
-        ok ->
-            ?LOG_INFO("redis_auth_failover_loaded fallback_plugin=~p", [Fallback]);
-        {error, Reason} ->
-            ?LOG_ERROR("redis_auth_failover_load_failed fallback_plugin=~p reason=~p",
-                       [Fallback, Reason])
-    end.
-
-failover_plugin() ->
-    Bin = conf_bin(failover_plugin, <<"emqx_auth_http">>),
-    try list_to_existing_atom(binary_to_list(Bin))
-    catch _:_ -> emqx_auth_http
-    end.
-
 %% Lowest-common-denominator reachability check: a plain TCP connect keeps a
 %% down Redis from producing one eredis crash report per retry, and a PING on
 %% a real client verifies that auth/database are usable.
-probe_redis() ->
-    probe_redis(redis_options()).
-
 probe_redis(Opts) ->
     #{host := Host0, port := Port, database := Database,
       password := Password, connect_timeout := Timeout} = Opts,

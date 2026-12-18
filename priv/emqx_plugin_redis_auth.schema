@@ -119,33 +119,6 @@
   {datatype, flag}
 ]}.
 
-%% Startup failover: probe Redis on startup and, if unreachable after
-%% `start_retry_count' attempts, unload this plugin and load the fallback
-%% auth plugin instead.
-{mapping, "redis_auth.start_failover",
-         "emqx_plugin_redis_auth.start_failover", [
-  {default, on},
-  {datatype, flag}
-]}.
-
-{mapping, "redis_auth.start_retry_count",
-         "emqx_plugin_redis_auth.start_retry_count", [
-  {default, 3},
-  {datatype, integer}
-]}.
-
-{mapping, "redis_auth.start_retry_interval_ms",
-         "emqx_plugin_redis_auth.start_retry_interval_ms", [
-  {default, 1000},
-  {datatype, integer}
-]}.
-
-{mapping, "redis_auth.failover_plugin",
-         "emqx_plugin_redis_auth.failover_plugin", [
-  {default, "emqx_auth_http"},
-  {datatype, string}
-]}.
-
 %%--------------------------------------------------------------------
 %% Authentication audit log
 %%--------------------------------------------------------------------
